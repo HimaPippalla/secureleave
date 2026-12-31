@@ -1,0 +1,16 @@
+# Local run with a hardened container. Create .env first (see .env.example).
+services:
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite:////data/secureleave.db
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: ["db:/data"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+volumes:
+  db:

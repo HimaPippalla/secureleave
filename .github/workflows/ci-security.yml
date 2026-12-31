@@ -1,0 +1,193 @@
+name: CI / Security pipeline
+
+on:
+  push: { branches: [main] }
+  pull_request:
+  schedule: [{ cron: "0 3 * * 1" }]   # weekly: catches newly disclosed CVEs in unchanged code
+
+permissions:
+  contents: read            # least privilege by default; jobs elevate only what they need
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  IMAGE: secureleave:${{ github.sha }}
+
+jobs:
+  # 1 ─────────────────────────────────────────────── tests + lint
+  test:
+    name: Lint & unit/abuse-case tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip }
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest --cov=app --cov-report=xml --cov-report=term-missing --cov-fail-under=90
+      - uses: actions/upload-artifact@v4
+        with: { name: coverage, path: coverage.xml }
+
+  # 2 ─────────────────────────────────────────────── secret detection
+  secrets:
+    name: Secret scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }          # scan full history, not just the tip
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}   # only needed for GitHub *organisation* repos
+
+  # 3 ─────────────────────────────────────────────── SAST
+  sast:
+    name: SAST (Bandit + Semgrep)
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - run: pip install bandit==1.9.4 semgrep
+      - name: Bandit (fails on medium+ severity)
+        run: bandit -r app -c pyproject.toml -ll
+      - name: Semgrep (OWASP Top 10 + Python + secrets rules)
+        run: |
+          semgrep scan --config p/owasp-top-ten --config p/python --config p/jwt --config p/secrets \
+            --sarif --output semgrep.sarif --error app
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('semgrep.sarif') != ''
+        with: { sarif_file: semgrep.sarif, category: semgrep }
+
+  # 4 ─────────────────────────────────────────────── SCA
+  sca:
+    name: SCA (pip-audit + Snyk)
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - run: pip install pip-audit
+      - name: pip-audit against PyPI advisory DB (OSV)
+        run: pip-audit -r requirements.txt --strict
+      - name: Snyk open-source scan (runs when SNYK_TOKEN secret is configured)
+        if: env.SNYK_TOKEN != ''
+        uses: snyk/actions/python@master
+        with:
+          args: --file=requirements.txt --severity-threshold=high
+
+  dependency-review:
+    name: Dependency review (PRs)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v4
+        with: { fail-on-severity: high }
+
+  # 5 ─────────────────────────────────────────────── optional SonarCloud quality gate
+  sonar:
+    name: SonarCloud quality gate (optional)
+    runs-on: ubuntu-latest
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        if: env.SONAR_TOKEN != ''
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        if: env.SONAR_TOKEN != ''
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - if: env.SONAR_TOKEN != ''
+        run: pip install -r requirements-dev.txt && pytest --cov=app --cov-report=xml
+      - if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+        env: { SONAR_TOKEN: "${{ secrets.SONAR_TOKEN }}" }
+      - if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        timeout-minutes: 5
+        env: { SONAR_TOKEN: "${{ secrets.SONAR_TOKEN }}" }
+
+  # 6 ─────────────────────────────────────────────── container + IaC
+  container:
+    name: Container build, Trivy scan, SBOM
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t "$IMAGE" .
+      - name: Trivy - fail on fixable HIGH/CRITICAL
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: sarif
+          output: trivy.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('trivy.sarif') != ''
+        with: { sarif_file: trivy.sarif, category: trivy }
+      - name: SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with: { image: "${{ env.IMAGE }}", format: cyclonedx-json, output-file: sbom.cdx.json }
+      - name: Dockerfile + Kubernetes manifest misconfiguration scan (Checkov)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: dockerfile,kubernetes
+          quiet: true
+          soft_fail: false
+
+  # 7 ─────────────────────────────────────────────── DAST
+  dast:
+    name: DAST (OWASP ZAP API scan)
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions: { contents: read, issues: write }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the API
+        run: |
+          docker build -t secureleave:dast .
+          docker run -d --name api -p 8000:8000 \
+            -e ENV=ci -e GLOBAL_RATE_LIMIT=100000 -e LOGIN_RATE_LIMIT=100000 \
+            -e DATABASE_URL=sqlite:////data/dast.db \
+            -e SECRET_KEY="$(openssl rand -hex 32)" \
+            -e AUDIT_HMAC_KEY="$(openssl rand -hex 32)" \
+            secureleave:dast
+          for i in $(seq 1 30); do curl -fs http://localhost:8000/healthz && break || sleep 1; done
+      - name: ZAP API scan against the OpenAPI schema
+        uses: zaproxy/action-api-scan@v0.9.0
+        with:
+          target: http://localhost:8000/openapi.json
+          format: openapi
+          rules_file_name: .zap/rules.tsv
+          allow_issue_writing: false
+          fail_action: true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: zap-report, path: "report_*.*" }
+
+  # 8 ─────────────────────────────────────────────── single required status check
+  security-gate:
+    name: Security gate
+    if: always()
+    needs: [test, secrets, sast, sca, container, dast]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any required stage failed or was skipped
+        run: |
+          echo '${{ toJSON(needs) }}' | python3 -c "
+          import json,sys
+          bad=[k for k,v in json.load(sys.stdin).items() if v['result']!='success']
+          print('Failed stages:',bad) if bad else print('All security stages passed')
+          sys.exit(1 if bad else 0)"

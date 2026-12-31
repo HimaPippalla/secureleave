@@ -1,0 +1,3 @@
+# ZAP rule id <TAB> action (IGNORE | WARN | FAIL) <TAB> reason
+# Start strict; add IGNORE lines only with a written justification.
+10049	IGNORE	(Storable and Cacheable Content) API sends Cache-Control: no-store on every response
