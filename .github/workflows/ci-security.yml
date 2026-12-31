@@ -108,7 +108,7 @@ jobs:
       - if: env.SONAR_TOKEN != ''
         run: pip install -r requirements-dev.txt && pytest --cov=app --cov-report=xml
       - if: env.SONAR_TOKEN != ''
-        uses: SonarSource/sonarqube-scan-action@v5
+        uses: SonarSource/sonarqube-scan-action@v6
         env: { SONAR_TOKEN: "${{ secrets.SONAR_TOKEN }}" }
       - if: env.SONAR_TOKEN != ''
         uses: SonarSource/sonarqube-quality-gate-action@v1
